@@ -9,6 +9,7 @@
 Что делает скрипт:
   * печатает цифры для карточек «Что говорят соседи», карточки «мест к аренде»
     и процентов опасений в FAQ — их нужно вручную вписать в index.html;
+  * печатает подробные распределения по всем вопросам для страницы analytics.html;
   * с вторым аргументом заменяет строки таблицы «Ответы по корпусам»
     (всё между <tbody> и </tbody>) прямо в index.html.
 
@@ -35,6 +36,7 @@ import math
 import re
 import statistics as st
 import sys
+from collections import Counter
 
 TOTAL_APARTMENTS = 2537
 
@@ -67,11 +69,34 @@ HEADERS = {
     'appeal': ('Готовы ли вы поддержать обращение в Департамент транспорта Москвы? / Готов(а) отправить',
                'Готовы ли вы поддержать обращение в Департамент транспорта Москвы? / Уже отправил',
                'Готовы ли вы поддержать обращение в Департамент транспорта Москвы? / Готов(а) подписать'),
+    'cars': 'Сколько легковых автомобилей есть в вашей семье',
+    'search': 'Сколько времени обычно занимает поиск парковочного места вечером?',
+    'impact': 'Насколько существующая ситуация с парковкой влияет на вашу повседневную жизнь?',
+    'location': 'Какое расположение нового паркинга вы считаете наиболее удобным для жителей ЖК?',
+}
+
+# Вопросы с множественным выбором: берём все столбцы, начинающиеся с этого префикса.
+MULTI = {
+    'park_where': 'Где вы обычно паркуете свои автомобили? / ',
+    'situations': 'С какими ситуациями, связанными с парковкой в ЖК, вам приходилось лично '
+                  'сталкиваться или которые вы наблюдали? / ',
+    'signs': 'Что изменилось у вашего дома после установки знаков «Остановка запрещена»? / ',
+    'fears': 'Какие опасения у вас вызывает строительство нового паркинга? / ',
+    'refuse': 'По каким причинам вы могли бы отказаться от аренды машино-места даже при наличии '
+              'потребности в парковке? / ',
+    'important': 'Что для вас важнее всего в паркинге? / ',
+    'measures': 'Какие меры, на ваш взгляд, могли бы наиболее эффективно решить проблему нехватки '
+                'парковочных мест в ЖК «На Базовской»? / ',
 }
 COL = {}
+COLM = {}
+HEADER = []
 
 
 def find_columns(header):
+    global HEADER
+    HEADER = header
+
     def one(prefix):
         hits = [i for i, h in enumerate(header) if h.strip().startswith(prefix)]
         if len(hits) != 1:
@@ -80,6 +105,14 @@ def find_columns(header):
         return hits[0]
     for key, prefix in HEADERS.items():
         COL[key] = tuple(one(p) for p in prefix) if isinstance(prefix, tuple) else one(prefix)
+
+
+def find_multi(header):
+    for key, prefix in MULTI.items():
+        hits = [i for i, h in enumerate(header) if h.startswith(prefix)]
+        if not hits:
+            sys.exit(f'Нет столбцов по префиксу «{prefix}». Сверьте MULTI с заголовком CSV.')
+        COLM[key] = hits
 
 LABELS = {'ok': 'Надёжно', 'mid': 'Ориентир', 'low': 'Мало ответов'}
 SPOTS = {'1 место': 1, '2 места': 2, '3 места и более': 3}
@@ -118,6 +151,97 @@ def rub(v):
     return f'{int(v):,}'.replace(',', ' ') if v is not None else '—'
 
 
+def dist(key, rows):
+    """[(label, count)] по вопросу с одним ответом, по убыванию частоты."""
+    return Counter(x[COL[key]].strip() for x in rows).most_common()
+
+
+def multi_stats(key, rows):
+    """[(label, count, pct)] по вопросу с множественным выбором, по убыванию доли."""
+    n = len(rows)
+    out = []
+    for i in COLM[key]:
+        cnt = sum(1 for x in rows if x[i].strip())
+        out.append((HEADER[i].split(' / ')[-1], cnt, 100 * cnt / n))
+    return sorted(out, key=lambda t: -t[1])
+
+
+def price_values(rows):
+    vals = []
+    for x in rows:
+        s = x[COL['price']].replace(' ', '').replace('\xa0', '')
+        if re.fullmatch(r'\d+', s):
+            vals.append(int(s))
+    return vals
+
+
+def price_buckets(rows):
+    """Доли по диапазонам цены: до 3, 3–5, 5–8, 8–12 и свыше 12 тыс. ₽."""
+    vals = price_values(rows)
+    edges = [(0, 3000, 'до 3 000 ₽'), (3000, 5000, '3 000–5 000 ₽'), (5000, 8000, '5 000–8 000 ₽'),
+             (8000, 12000, '8 000–12 000 ₽'), (12000, 10 ** 12, 'свыше 12 000 ₽')]
+    out = [(label, sum(1 for v in vals if lo <= v < hi)) for lo, hi, label in edges]
+    n = len(vals) or 1
+    return [(label, cnt, 100 * cnt / n) for label, cnt in out], len(vals)
+
+
+def analytics_report(rows):
+    """Печатает цифры для страницы analytics.html (по «первым» ответам жителей)."""
+    n = len(rows)
+    print(f'\n=== Подробная аналитика ({n} «первых» ответов жителей) ===')
+
+    print('\n— Авто в семье —')
+    for label, cnt in dist('cars', rows):
+        print(f'  {cnt:>4} {100 * cnt / n:5.1f}%  {label}')
+
+    print('\n— Время поиска места вечером —')
+    for label, cnt in dist('search', rows):
+        print(f'  {cnt:>4} {100 * cnt / n:5.1f}%  {label}')
+
+    print('\n— Влияние на повседневную жизнь —')
+    for label, cnt in dist('impact', rows):
+        print(f'  {cnt:>4} {100 * cnt / n:5.1f}%  {label}')
+
+    print('\n— Отношение к паркингу —')
+    for label, cnt in dist('support', rows):
+        print(f'  {cnt:>4} {100 * cnt / n:5.1f}%  {label}')
+
+    print('\n— Готовность арендовать —')
+    for label, cnt in dist('rent', rows):
+        print(f'  {cnt:>4} {100 * cnt / n:5.1f}%  {label}')
+
+    print('\n— Сколько мест готовы арендовать —')
+    for label, cnt in dist('spots', rows):
+        print(f'  {cnt:>4} {100 * cnt / n:5.1f}%  {label}')
+
+    print('\n— Приемлемая цена по диапазонам —')
+    buckets, total = price_buckets(rows)
+    for label, cnt, pct in buckets:
+        print(f'  {cnt:>4} {pct:5.1f}%  {label}')
+    vals = price_values(rows)
+    if vals:
+        q = st.quantiles(vals, n=4)
+        print(f'  медиана {rub(st.median(vals))} ₽; середина 50% ответов — '
+              f'{rub(q[0])}–{rub(q[2])} ₽ (числовых ответов {total})')
+
+    print('\n— Удобное расположение паркинга —')
+    for label, cnt in dist('location', rows):
+        print(f'  {cnt:>4} {100 * cnt / n:5.1f}%  {label}')
+
+    for title, key in [
+        ('Где обычно оставляют машины', 'park_where'),
+        ('Что происходит во дворах', 'situations'),
+        ('Что изменилось после знаков', 'signs'),
+        ('Опасения', 'fears'),
+        ('Причины отказа от аренды', 'refuse'),
+        ('Что важнее в паркинге', 'important'),
+        ('Какие меры помогут', 'measures'),
+    ]:
+        print(f'\n— {title} (мультивыбор) —')
+        for label, cnt, pct in multi_stats(key, rows):
+            print(f'  {cnt:>4} {pct:5.1f}%  {label}')
+
+
 def table_rows(residents):
     out = []
     for k, apts in APARTMENTS.items():
@@ -145,6 +269,7 @@ def main():
     with open(sys.argv[1], encoding='utf-8') as fh:
         header, *rows = list(csv.reader(fh))
     find_columns(header)
+    find_multi(header)
     residents = [x for x in rows if x[COL['building']].startswith('Корпус')]
     first = [x for x in residents if x[COL['repeat']].startswith('Нет')]
 
@@ -171,6 +296,8 @@ def main():
                       ('Сомнения в реализации', 'fear_doubt')]:
         v = share(marked(COL[col]), first)
         print(f'  {name:<36} {v:6.2f} → {round(v)}%')
+
+    analytics_report(first)
 
     print(f'\nТаблица по корпусам ({len(residents)} анкет):')
     rows_html = table_rows(residents)
